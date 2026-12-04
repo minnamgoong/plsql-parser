@@ -481,6 +481,62 @@ END;
         assert mapper.findErrorFile(baseFiles, null) == null
     }
 
+    runCase('[엣지] findErrorFile에 git diff --name-status --diff-filter=AM 출력(멀티라인 String) 직접 전달') {
+        String gitDiffAm = [
+            "A\t${fSpec.absolutePath}",
+            "M\t${fBody.absolutePath}",
+            "M\tREADME.md",
+            "A\t${fFunc.absolutePath}"
+        ].join('\r\n') + '\n'
+
+        String bodyErr = 'NAME: COXXX.PAV4_AAA, TYPE: PACKAGE BODY, LINE: 26, POSITION: 67, TEXT:PL/SQL: ORA-00904:"S"."XXXID": invalid identifier, ATTRIBUTE: ERROR, MESSAGE NUMBER: 0'
+        String specErr = "NAME: COXXX.PAV4_AAA, TYPE: PACKAGE, LINE: 2, POSITION: 5, TEXT:PLS-00356: 'NO_TBL' must name a table to which the user has access, ATTRIBUTE: ERROR, MESSAGE NUMBER: 356"
+        String fnErr = 'NAME: COXXX.FN_CALC_AMT, TYPE: FUNCTION, LINE: 3, POSITION: 10, TEXT:PL/SQL: ORA-00913: too many values, ATTRIBUTE: ERROR, MESSAGE NUMBER: 0'
+
+        assert mapper.findErrorFile(gitDiffAm, bodyErr) == fBody.absolutePath
+        assert mapper.findErrorFile(gitDiffAm, specErr) == fSpec.absolutePath
+        assert mapper.findErrorFile(gitDiffAm, fnErr) == fFunc.absolutePath
+
+        Map detail = mapper.mapCompileErrorsToFiles(gitDiffAm, bodyErr + '\n' + fnErr)
+        assert detail.errorFilePaths == [fBody.absolutePath, fFunc.absolutePath]
+    }
+
+    runCase('[엣지] findErrorFile에 git diff --name-status --diff-filter=AM 출력(1줄 단일 String) 직접 전달') {
+        String singleLineDiff = "M\t${fBody.absolutePath}\n"
+        String bodyErr = 'NAME: COXXX.PAV4_AAA, TYPE: PACKAGE BODY, LINE: 26, POSITION: 67, TEXT:PL/SQL: ORA-00904:"S"."XXXID": invalid identifier, ATTRIBUTE: ERROR, MESSAGE NUMBER: 0'
+
+        assert mapper.findErrorFile(singleLineDiff, bodyErr) == fBody.absolutePath
+    }
+
+    runCase('[엣지] findErrorFile에 git diff --name-status .readLines() 리스트 / D 제외 / R100 / 8진수 한글 경로 직접 전달') {
+        File fKorean = new File(fnDir, '주문함수2.sql')
+        fKorean.bytes = 'CREATE OR REPLACE FUNCTION COXXX."주문_FN2" RETURN NUMBER IS BEGIN RETURN 1; END;'.getBytes('UTF-8')
+
+        // UTF-8 bytes for 주문함수2: \354\243\274\353\254\270\355\225\250\354\210\2302
+        String quotedKorean = "\"${fnDir.absolutePath}/\\354\\243\\274\\353\\254\\270\\355\\225\\250\\354\\210\\2302.sql\""
+        List<String> diffLines = [
+            "D\t${fSpec.absolutePath}",
+            "R100\t${pkgDir.absolutePath}/old_body.sql\t${fBody.absolutePath}",
+            "A\t${quotedKorean}",
+            "M\tnotes.txt"
+        ]
+
+        String bodyErr = 'NAME: COXXX.PAV4_AAA, TYPE: PACKAGE BODY, LINE: 10, POSITION: 5, TEXT:PL/SQL: ORA-00942: table or view does not exist, ATTRIBUTE: ERROR, MESSAGE NUMBER: 0'
+        String specErr = "NAME: COXXX.PAV4_AAA, TYPE: PACKAGE, LINE: 2, POSITION: 5, TEXT:PLS-00356: 'NO_TBL' must name a table to which the user has access, ATTRIBUTE: ERROR, MESSAGE NUMBER: 356"
+        String koreanErr = 'NAME: COXXX."주문_FN2", TYPE: FUNCTION, LINE: 1, POSITION: 10, TEXT:PL/SQL: ORA-00904:"COL": invalid identifier, ATTRIBUTE: ERROR, MESSAGE NUMBER: 0'
+
+        assert mapper.findErrorFile(diffLines, bodyErr) == fBody.absolutePath
+        assert mapper.findErrorFile(diffLines, specErr) == null // D 상태는 제외되어야 함
+        assert mapper.findErrorFile(diffLines, koreanErr) == fKorean.absolutePath
+    }
+
+    runCase('[엣지] findErrorFile에 줄바꿈 경로 문자열(git diff --name-only 형식) 직접 전달') {
+        String nameOnly = "${fSpec.absolutePath}\n${fBody.absolutePath}\nREADME.md\n"
+        String bodyErr = 'NAME: COXXX.PAV4_AAA, TYPE: PACKAGE BODY, LINE: 26, POSITION: 67, TEXT:PL/SQL: ORA-00904:"S"."XXXID": invalid identifier, ATTRIBUTE: ERROR, MESSAGE NUMBER: 0'
+
+        assert mapper.findErrorFile(nameOnly, bodyErr) == fBody.absolutePath
+    }
+
     println "----------------------------------------"
     println "테스트 완료: ${passed} passed, ${failed} failed"
 } finally {
