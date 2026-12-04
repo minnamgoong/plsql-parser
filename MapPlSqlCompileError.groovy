@@ -23,14 +23,15 @@ import java.util.regex.Pattern
  *   def mapper = load 'MapPlSqlCompileError.groovy'
  *   // 에러를 낸 .sql 파일 경로 1건만 바로 받기 (없으면 null)
  *   String errorFile = mapper.findErrorFile(['sql/pav4_aaa_spec.sql', 'sql/pav4_aaa_body.sql'], errorMessage)
- *   String diffErrorFile = mapper.findErrorFileFromGitDiff(gitDiffOutput, errorMessage)
+ *   // git diff --name-status --diff-filter=AM 결과 문자열(또는 .readLines() 리스트)도 그대로 전달 가능:
+ *   String gitDiffFiles = sh(script: 'git diff --name-status --diff-filter=AM HEAD~1 HEAD', returnStdout: true)
+ *   String diffErrorFile = mapper.findErrorFile(gitDiffFiles, errorMessage)
  *
  *   // 상세 매핑 결과(오브젝트/에러 목록 포함)가 필요한 경우:
  *   Map result = mapper.mapCompileErrorsToFiles(['sql/pav4_aaa_spec.sql', 'sql/pav4_aaa_body.sql'], errorMessage)
- *   // 단일 파일 경로 전달도 가능:
+ *   // 단일 파일 경로 또는 git diff --name-status 결과 전달도 가능:
  *   Map singleResult = mapper.mapCompileErrorsToFiles('sql/pav4_aaa_body.sql', errorMessage)
- *   // git diff --name-status 출력 기반 매핑:
- *   Map diffResult = mapper.mapCompileErrorsFromGitDiff(gitDiffOutput, errorMessage)
+ *   Map diffResult = mapper.mapCompileErrorsToFiles(gitDiffFiles, errorMessage)
  *
  * 반환 구조:
  *   [
@@ -65,11 +66,12 @@ import java.util.regex.Pattern
  */
 
 /**
- * .sql 파일 경로(단일 String, Collection<String>, String[])와 컴파일 에러 문자열을 받아
+ * .sql 파일 경로(단일 String, Collection<String>, String[]) 또는
+ * git diff --name-status(--diff-filter=AM 등) 출력 문자열/라인 리스트와 컴파일 에러 문자열을 받아
  * 에러를 발생시킨 .sql 파일의 입력 경로 하나만 반환합니다.
  * 매칭되는 파일이 없으면 null, 여러 파일이 매칭되면 첫 번째 에러 파일 경로를 반환합니다.
  *
- * @param sqlFilePaths .sql 파일 경로 (String, Collection<String>, 또는 String[])
+ * @param sqlFilePaths .sql 파일 경로 (String, Collection<String>, String[]) 또는 git diff --name-status 출력
  * @param errorMessage JDBC 컴파일 프로그램이 반환한 에러 문자열
  * @param options 선택 옵션 (mapCompileErrorsToFiles와 동일)
  * @return 에러를 발생시킨 .sql 파일의 입력 경로, 매칭 실패 시 null
@@ -117,12 +119,13 @@ private String extractFirstErrorFilePath(Map<String, Object> mappingResult) {
 }
 
 /**
- * .sql 파일 경로(단일 String, Collection<String>, String[])와 컴파일 에러 문자열을 받아
+ * .sql 파일 경로(단일 String, Collection<String>, String[]) 또는
+ * git diff --name-status(--diff-filter=AM 등) 출력 문자열/라인 리스트와 컴파일 에러 문자열을 받아
  * 에러를 발생시킨 오브젝트와 대응되는 .sql 파일 매핑 결과를 반환합니다.
  *
  * 구형 Jenkins CPS 버그(JENKINS-26481) 회피를 위해 인덱스 기반 for 루프를 사용합니다.
  *
- * @param sqlFilePaths .sql 파일 경로 (String, Collection<String>, 또는 String[])
+ * @param sqlFilePaths .sql 파일 경로 (String, Collection<String>, String[]) 또는 git diff --name-status 출력
  * @param errorMessage JDBC 컴파일 프로그램이 반환한 에러 문자열
  * @param options 선택 옵션:
  *                - includeWarnings (boolean, 기본값 false): ATTRIBUTE가 WARNING인 항목 포함 여부
@@ -634,16 +637,16 @@ private List<String> normalizeInputFilePaths(Object filePaths) {
 
     Set<String> uniquePaths = new LinkedHashSet<String>()
     if (filePaths instanceof CharSequence) {
-        addIfValidSqlPath(uniquePaths, filePaths)
+        addPathsFromInputItem(uniquePaths, filePaths)
     } else if (filePaths instanceof Collection) {
         Collection col = (Collection) filePaths
         for (Object item : col) {
-            addIfValidSqlPath(uniquePaths, item)
+            addPathsFromInputItem(uniquePaths, item)
         }
     } else if (filePaths instanceof Object[]) {
         Object[] arr = (Object[]) filePaths
         for (int i = 0; i < arr.length; i++) {
-            addIfValidSqlPath(uniquePaths, arr[i])
+            addPathsFromInputItem(uniquePaths, arr[i])
         }
     } else {
         throw new IllegalArgumentException('sqlFilePaths must be a String, Collection, or array of file paths')
@@ -654,14 +657,65 @@ private List<String> normalizeInputFilePaths(Object filePaths) {
 }
 
 @NonCPS
-private void addIfValidSqlPath(Set<String> target, Object item) {
+private void addPathsFromInputItem(Set<String> target, Object item) {
     if (item == null) {
         return
     }
-    String path = item.toString().trim()
-    if (!path.isEmpty() && isSqlFilePath(path)) {
-        target.add(path)
+    String raw = normalizeLineEndings(item.toString())
+    if (raw.trim().isEmpty()) {
+        return
     }
+
+    String[] lines = raw.split('\n', -1)
+    for (int i = 0; i < lines.length; i++) {
+        String line = lines[i]
+        if (line == null || line.trim().isEmpty()) {
+            continue
+        }
+
+        String path = extractPathFromSingleInputLine(line)
+        if (path != null && !path.isEmpty() && isSqlFilePath(path)) {
+            target.add(path)
+        }
+    }
+}
+
+@NonCPS
+private String extractPathFromSingleInputLine(String line) {
+    if (line.indexOf('\t') >= 0) {
+        String[] cols = line.split('\t', -1)
+        if (cols.length >= 2) {
+            String status = cols[0].trim().toUpperCase(Locale.ROOT)
+            if (isGitDiffStatusCode(status)) {
+                if (status.startsWith('D')) {
+                    return null
+                }
+                String rawPath = null
+                if (status.startsWith('R') || status.startsWith('C')) {
+                    if (cols.length >= 3) {
+                        rawPath = cols[2]
+                    }
+                } else {
+                    rawPath = cols[1]
+                }
+                if (rawPath == null || rawPath.trim().isEmpty()) {
+                    return null
+                }
+                return unescapeGitQuotedPath(rawPath.trim())
+            }
+        }
+    }
+
+    return unescapeGitQuotedPath(line.trim())
+}
+
+@NonCPS
+private boolean isGitDiffStatusCode(String status) {
+    if (status == null || status.isEmpty()) {
+        return false
+    }
+    // Git --name-status 코드: A, M, D, T, U, X, B, R[000-100], C[000-100]
+    return Pattern.matches('^(?:[AMDTUXB]|[RC]\\d{0,3})$', status)
 }
 
 @NonCPS
